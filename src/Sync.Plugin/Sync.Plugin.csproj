@@ -20,6 +20,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Content Include="Icon\LunarSync.png" Link="images\icon.png" CopyToOutputDirectory="Always" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\Sync.Client.Core\Sync.Client.Core.csproj" />
     <PackageReference Include="Penumbra.Api" Version="5.15.1" />
     <PackageReference Include="Glamourer.Api" Version="2.8.0" />
