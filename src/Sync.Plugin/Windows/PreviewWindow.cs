@@ -13,7 +13,9 @@ namespace Sync.Plugin.Windows;
 public sealed class PreviewWindow : ThemedWindow
 {
     private readonly Plugin plugin;
+    private static readonly TimeSpan ResendCooldown = TimeSpan.FromSeconds(10);
     private string filter = string.Empty;
+    private DateTime resendAt = DateTime.MinValue;
 
     public PreviewWindow(Plugin plugin) : base("Lunar Sync Preview###LunarSyncPreview")
     {
@@ -37,6 +39,16 @@ public sealed class PreviewWindow : ThemedWindow
             if (ImGui.Button("Collect now"))
                 collector.CollectNow();
         }
+        ImGui.SameLine();
+        using (ImRaii.Disabled(collector.Busy || sync.Uploading || !sync.IsConnected || !sync.HasOnlinePairs || DateTime.UtcNow < resendAt))
+        {
+            if (ImGui.Button("Re-upload Mods"))
+            {
+                resendAt = DateTime.UtcNow + ResendCooldown;
+                collector.CollectAndResend();
+            }
+        }
+        Ui.Tooltip("Use this if a pair still sees an old emote or mod.");
         ImGui.SameLine();
         ImGui.TextDisabled(collector.Busy ? "Checking your files..." : collector.Status);
         if (collector.LastTrigger.Length > 0)

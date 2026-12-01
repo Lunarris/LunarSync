@@ -88,6 +88,7 @@ public sealed class Plugin : IDalamudPlugin
         Collector = new CharacterCollector(Framework, ObjectTable, ClientState, new PluginIpc(PluginInterface),
             () => previewWindow.IsOpen || (Sync.IsConnected && Sync.HasOnlinePairs), OnSnapshot,
             new TransientStore(Path.Combine(PluginInterface.GetPluginConfigDirectory(), "transient.json")));
+        Sync.FileChanged += Collector.Recheck;
         changeEvents = new ChangeEvents(PluginInterface, Collector.IsOwned, PairSync.IsPairCollection,
             Collector.MarkDirty, Collector.OnResourceResolved);
 
@@ -121,6 +122,7 @@ public sealed class Plugin : IDalamudPlugin
         WindowSystem.RemoveAllWindows();
         pairMenu.Dispose();
         changeEvents.Dispose();
+        Sync.FileChanged -= Collector.Recheck;
         Collector.Dispose();
         Sync.DataReceived -= PairSync.OnData;
         Sync.PairGone -= PairSync.OnGone;
@@ -132,7 +134,7 @@ public sealed class Plugin : IDalamudPlugin
 
     public static string Build { get; } = ReadBuild();
 
-    private void OnSnapshot(CharacterSnapshot snapshot)
+    private void OnSnapshot(CharacterSnapshot snapshot, bool resend)
     {
         var fresh = snapshot.DroppedAnimations.Where(notifiedDropped.Add).ToList();
         if (fresh.Count > 0)
@@ -145,7 +147,7 @@ public sealed class Plugin : IDalamudPlugin
                 Minimized = false,
             }));
         }
-        Sync.OnSnapshot(snapshot);
+        Sync.OnSnapshot(snapshot, resend);
     }
 
     private static string ReadBuild()
@@ -222,21 +224,9 @@ public sealed class Plugin : IDalamudPlugin
             Configuration.Save();
     }
 
-    public void SetBlocked(string? uid, Apply.SyncFilter filter, bool blocked)
+    public void SetBlocked(Apply.SyncFilter filter, bool blocked)
     {
-        if (uid is null)
-        {
-            Configuration.BlockedForAll = blocked ? Configuration.BlockedForAll | filter : Configuration.BlockedForAll & ~filter;
-        }
-        else
-        {
-            var current = Configuration.BlockedByPair.GetValueOrDefault(uid);
-            var next = blocked ? current | filter : current & ~filter;
-            if (next == Apply.SyncFilter.None)
-                Configuration.BlockedByPair.Remove(uid);
-            else
-                Configuration.BlockedByPair[uid] = next;
-        }
+        Configuration.BlockedForAll = blocked ? Configuration.BlockedForAll | filter : Configuration.BlockedForAll & ~filter;
         Configuration.Save();
         PairSync.FiltersChanged();
     }

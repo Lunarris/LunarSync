@@ -8,6 +8,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Dalamud.Plugin.Services;
+using Microsoft.AspNetCore.SignalR;
 using Sync.Client.Core;
 using Sync.Plugin.Collection;
 using Sync.Plugin.Interop;
@@ -27,12 +28,18 @@ public enum PairSyncPhase
     Paused,
 }
 
-public sealed record PairSyncView(PairSyncPhase Phase, int FilesTotal, int FilesReady, int FilesFailed, DateTime? AppliedAt, string? Error, string Build);
+public sealed record PairSyncView(PairSyncPhase Phase, int FilesTotal, int FilesReady, int FilesFailed, DateTime? AppliedAt, string? Error, string Build, bool Updating);
 
 public sealed class PairSyncManager : IDisposable
 {
     private const int DownloadAttempts = 4;
+    private const string ModError = "Couldn't load their mods. Try re-applying them.";
     private static readonly TimeSpan ScanInterval = TimeSpan.FromMilliseconds(250);
+    private static readonly TimeSpan DataRequestInterval = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan[] FileRetryDelays =
+        [TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(5)];
+    private static readonly TimeSpan[] ModRetryDelays =
+        [TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(15)];
 
     private readonly IFramework framework;
     private readonly IObjectTable objectTable;
@@ -42,7 +49,9 @@ public sealed class PairSyncManager : IDisposable
     private readonly CrashGuard crashGuard;
     private readonly CancellationTokenSource lifetime = new();
     private readonly ConcurrentDictionary<string, PairRecord> records = new(StringComparer.Ordinal);
+    private readonly Func<SyncConnection?> connection;
     private DateTime nextScan = DateTime.MinValue;
+    private long nextDataRequest;
 
     private sealed class PairRecord(string uid)
     {
@@ -58,6 +67,13 @@ public sealed class PairSyncManager : IDisposable
         public int FilesReady;
         public int FilesFailed;
         public string? Error;
+        public DateTime FileRetryAt = DateTime.MaxValue;
+        public int FileRetries;
+        public bool Retrying;
+        public bool Checking;
+        public bool Repairing;
+        public bool Refresh;
+        public bool Rebuild;
 
         public bool Dead;
         public PairSyncPhase Phase = PairSyncPhase.Waiting;
@@ -69,6 +85,10 @@ public sealed class PairSyncManager : IDisposable
         public DateTime? AppliedAt;
         public Guid Collection;
         public string? ModKey;
+        public bool ModFailed;
+        public int ModFailures;
+        public int ModVersion = -1;
+        public DateTime ModRetryAt = DateTime.MaxValue;
         public readonly Dictionary<SyncObjectKind, Guid> Customize = [];
     }
 
@@ -81,6 +101,7 @@ public sealed class PairSyncManager : IDisposable
         this.ipc = ipc;
         this.cache = cache;
         this.configuration = configuration;
+        this.connection = connection;
         Downloader = new Downloader(cache, connection, lifetime.Token);
         framework.Update += OnUpdate;
     }
@@ -102,7 +123,12 @@ public sealed class PairSyncManager : IDisposable
         if (!records.TryGetValue(uid, out var r))
             return null;
         lock (r)
-            return new PairSyncView(r.Phase, r.FilesTotal, r.FilesReady, r.FilesFailed, r.AppliedAt, r.Error, r.Data?.State.ClientBuild ?? string.Empty);
+        {
+            var error = !r.ModFailed ? r.Error : r.Error is null ? ModError : r.Error + "\n" + ModError;
+            var updating = r.Data is not null && (r.ReadyVersion < r.Version || r.Repairing);
+            return new PairSyncView(r.Phase, r.FilesTotal, r.FilesReady, r.FilesFailed, r.AppliedAt, error,
+                r.Data?.State.ClientBuild ?? string.Empty, updating);
+        }
     }
 
     public void OnData(string uid, IncomingData data)
@@ -122,7 +148,14 @@ public sealed class PairSyncManager : IDisposable
             var wasRemoved = r.Remove;
             r.Remove = false;
             if (!wasRemoved && r.Data?.Hash == data.Hash)
+            {
+                if (r.FilesFailed > 0)
+                {
+                    r.FileRetries = 0;
+                    r.FileRetryAt = DateTime.MinValue;
+                }
                 return;
+            }
             r.Data = data;
             r.Version++;
             r.Downloads?.Cancel();
@@ -158,6 +191,24 @@ public sealed class PairSyncManager : IDisposable
         r.FilesTotal = needed.Count;
         r.FilesReady = needed.Count(n => cache.Has(n.Hash));
         r.FilesFailed = 0;
+        r.FileRetries = 0;
+        r.FileRetryAt = DateTime.MaxValue;
+    }
+
+    private void FinishFiles(PairRecord r, List<(string Hash, string Extension)> needed)
+    {
+        r.FilesTotal = needed.Count;
+        r.FilesReady = needed.Count(n => cache.Has(n.Hash));
+        r.FilesFailed = needed.Count - r.FilesReady;
+        r.Error = r.FilesFailed > 0 ? $"{r.FilesFailed} file(s) could not be downloaded. {Downloader.LastError}" : null;
+        if (r.FilesFailed == 0)
+        {
+            r.FileRetries = 0;
+            r.FileRetryAt = DateTime.MaxValue;
+            return;
+        }
+        r.FileRetryAt = DateTime.UtcNow + FileRetryDelays[Math.Min(r.FileRetries, FileRetryDelays.Length - 1)];
+        r.FileRetries++;
     }
 
     public bool IsPaused(string uid) => !configuration.ApplyPairs || configuration.PausedPairs.Contains(uid);
@@ -219,8 +270,146 @@ public sealed class PairSyncManager : IDisposable
 
     public void Reapply(string uid)
     {
-        if (records.TryGetValue(uid, out var r))
-            Revert(r);
+        if (!records.TryGetValue(uid, out var r))
+            return;
+        lock (r)
+        {
+            if (r.Data is null || r.Remove || r.Checking)
+                return;
+            r.Checking = true;
+        }
+        _ = Task.Run(() => CheckAndReapplyAsync(r));
+    }
+
+    private async Task CheckAndReapplyAsync(PairRecord r)
+    {
+        var token = lifetime.Token;
+        try
+        {
+            await RequestLatestAsync(token);
+            IncomingData? data;
+            int version;
+            bool ready;
+            lock (r)
+            {
+                data = r.Data;
+                version = r.Version;
+                ready = r.ReadyVersion == version;
+            }
+            if (data is null)
+                return;
+            foreach (var (hash, _) in Needed(r.Uid, data))
+                await cache.CheckAsync(hash, token);
+            if (ready)
+                await FetchMissingAsync(r, data, version, repairing: true);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.Error(ex, "Checking a pair's files failed");
+        }
+        finally
+        {
+            lock (r)
+            {
+                r.Checking = false;
+                r.Rebuild = true;
+            }
+        }
+    }
+
+    private async Task RequestLatestAsync(CancellationToken token)
+    {
+        var now = DateTime.UtcNow.Ticks;
+        var due = Interlocked.Read(ref nextDataRequest);
+        if (connection() is not { } conn || now < due
+            || Interlocked.CompareExchange(ref nextDataRequest, now + DataRequestInterval.Ticks, due) != due)
+            return;
+        try
+        {
+            await conn.RequestPairDataAsync(token);
+        }
+        catch (HubException)
+        {
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Plugin.Log.Error(ex, "Fetching pairs' data failed");
+        }
+    }
+
+    private async Task FetchMissingAsync(PairRecord r, IncomingData data, int version, bool repairing)
+    {
+        var needed = Needed(r.Uid, data);
+        var missing = needed.Where(n => !cache.Has(n.Hash)).ToList();
+        int before;
+        var changed = repairing && missing.Count > 0;
+        lock (r)
+        {
+            if (r.Version != version)
+                return;
+            before = r.FilesReady;
+            if (repairing && missing.Count > 0)
+            {
+                r.Repairing = true;
+                r.FilesReady = needed.Count - missing.Count;
+            }
+        }
+        try
+        {
+            await Task.WhenAll(missing.Where(n => repairing || Downloader.ShouldRetry(n.Hash)).Select(n => Downloader.EnsureAsync(n.Hash, n.Extension, SyncTier.Pair)));
+        }
+        finally
+        {
+            lock (r)
+            {
+                if (repairing)
+                    r.Repairing = false;
+                if (r.Version == version)
+                {
+                    FinishFiles(r, needed);
+                    changed |= r.FilesReady > before;
+                }
+            }
+        }
+        if (changed)
+        {
+            foreach (var other in records.Values)
+            {
+                lock (other)
+                    other.Refresh = true;
+            }
+        }
+        cache.Evict(InUse());
+    }
+
+    private void RetryMissing(PairRecord r, IncomingData data, int version)
+    {
+        lock (r)
+        {
+            if (r.Version != version || r.FilesFailed == 0 || r.Retrying || r.Checking || DateTime.UtcNow < r.FileRetryAt)
+                return;
+            r.Retrying = true;
+            r.FileRetryAt = DateTime.UtcNow + FileRetryDelays[0];
+        }
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await FetchMissingAsync(r, data, version, repairing: false);
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.Error(ex, "Retrying a pair's files failed");
+            }
+            finally
+            {
+                lock (r)
+                    r.Retrying = false;
+            }
+        });
     }
 
     public void Dispose()
@@ -282,9 +471,7 @@ public sealed class PairSyncManager : IDisposable
             {
                 if (r.Version != version)
                     return;
-                r.FilesReady = needed.Count(n => cache.Has(n.Hash));
-                r.FilesFailed = needed.Count - r.FilesReady;
-                r.Error = r.FilesFailed > 0 ? $"{r.FilesFailed} file(s) could not be downloaded. {Downloader.LastError}" : null;
+                FinishFiles(r, needed);
                 r.ReadyVersion = version;
             }
             cache.Evict(InUse());
@@ -297,9 +484,12 @@ public sealed class PairSyncManager : IDisposable
             Plugin.Log.Error(ex, "Pair download failed");
             lock (r)
             {
-                r.Error = ex.Message;
                 if (r.Version == version)
+                {
+                    FinishFiles(r, needed);
+                    r.Error = ex.Message;
                     r.ReadyVersion = version;
+                }
             }
         }
     }
@@ -414,8 +604,23 @@ public sealed class PairSyncManager : IDisposable
             return;
         }
 
+        bool rebuild, refresh;
+        lock (r)
+        {
+            rebuild = r.Rebuild;
+            refresh = r.Refresh;
+            r.Rebuild = r.Refresh = false;
+        }
+        if (rebuild)
+        {
+            Revert(r);
+            return;
+        }
+        RetryMissing(r, data, version);
+
+        var retryMod = r.ModFailed && DateTime.UtcNow >= r.ModRetryAt;
         var owned = OwnedObjects.Find(objectTable, player.Value.Address, player.Value.Index);
-        if (r.AppliedVersion == version && owned.SequenceEqual(r.Objects))
+        if (!refresh && !retryMod && r.AppliedVersion == version && owned.SequenceEqual(r.Objects))
         {
             r.Phase = PairSyncPhase.Applied;
             return;
@@ -450,27 +655,35 @@ public sealed class PairSyncManager : IDisposable
         var paths = BuildPaths(r, data, risky);
         var modKey = ModKey(paths, state.Manipulation);
         var redraw = new HashSet<ushort>();
+        var modFailed = false;
         if (paths.Count > 0 || state.Manipulation.Length > 0 || r.Collection != Guid.Empty)
         {
-            if (r.Collection == Guid.Empty)
+            var created = r.Collection == Guid.Empty;
+            if (created)
                 r.Collection = ipc.CreateCollection("LunarSync_" + r.Uid[..8]);
-            if (r.Collection != Guid.Empty)
+            modFailed = r.Collection == Guid.Empty;
+            if (!modFailed)
             {
-                foreach (var o in fresh)
+                foreach (var o in owned.Where(o => created || fresh.Contains(o)))
                 {
                     if (ipc.AssignCollection(r.Collection, o.Index))
                         redraw.Add(o.Index);
                 }
                 if (modKey != r.ModKey)
                     crashGuard.Arm(risky, configuration.NicknameOf(r.Uid) ?? "pair " + r.Uid[..8]);
-                if (modKey != r.ModKey && ipc.SetMod(r.Collection, paths, state.Manipulation))
+                if (modKey != r.ModKey)
                 {
-                    r.ModKey = modKey;
-                    foreach (var o in owned)
-                        redraw.Add(o.Index);
+                    modFailed = !ipc.SetMod(r.Collection, paths, state.Manipulation);
+                    r.ModKey = modFailed ? null : modKey;
+                    if (!modFailed)
+                    {
+                        foreach (var o in owned)
+                            redraw.Add(o.Index);
+                    }
                 }
             }
         }
+        SetModResult(r, version, modFailed);
 
         foreach (var o in owned)
         {
@@ -523,12 +736,25 @@ public sealed class PairSyncManager : IDisposable
         r.Phase = PairSyncPhase.Applied;
     }
 
+    private static void SetModResult(PairRecord r, int version, bool failed)
+    {
+        if (!failed || r.ModVersion != version)
+            r.ModFailures = 0;
+        r.ModVersion = version;
+        r.ModFailed = failed;
+        r.ModRetryAt = failed && r.ModFailures < ModRetryDelays.Length
+            ? DateTime.UtcNow + ModRetryDelays[r.ModFailures]
+            : DateTime.MaxValue;
+        if (failed)
+            r.ModFailures++;
+    }
+
     private void Revert(PairRecord r)
     {
         if (r.Objects.Length == 0 && r.Collection == Guid.Empty && r.Customize.Count == 0)
             return;
         var previous = r.AppliedState;
-        var hadMod = r.ModKey is not null;
+        var hadMod = r.ModKey is not null || r.ModFailed;
         if (r.Collection != Guid.Empty)
         {
             ipc.DeleteCollection(r.Collection);
@@ -570,6 +796,7 @@ public sealed class PairSyncManager : IDisposable
                 ipc.PetNamesClear(player.Index);
         }
 
+        SetModResult(r, -1, false);
         r.Objects = [];
         r.AppliedState = null;
         r.AppliedVersion = -1;

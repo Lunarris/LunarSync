@@ -45,7 +45,7 @@ public sealed class CharacterCollector : IDisposable
     private readonly IClientState clientState;
     private readonly PluginIpc ipc;
     private readonly Func<bool> wanted;
-    private readonly Action<CharacterSnapshot> changed;
+    private readonly Action<CharacterSnapshot, bool> changed;
     private readonly ConcurrentDictionary<string, (long Length, long Ticks, string Hash)> hashCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly TransientStore transientStore;
     private ConcurrentDictionary<SyncObjectKind, ConcurrentDictionary<string, byte>> transient = new();
@@ -57,9 +57,10 @@ public sealed class CharacterCollector : IDisposable
     private DateTime nextPoll = DateTime.MinValue;
     private long dirtyAt;
     private int busy;
+    private int forced;
 
     public CharacterCollector(IFramework framework, IObjectTable objectTable, IClientState clientState, PluginIpc ipc,
-        Func<bool> wanted, Action<CharacterSnapshot> changed, TransientStore transientStore)
+        Func<bool> wanted, Action<CharacterSnapshot, bool> changed, TransientStore transientStore)
     {
         this.transientStore = transientStore;
         this.framework = framework;
@@ -84,6 +85,18 @@ public sealed class CharacterCollector : IDisposable
     public int TransientCount => Volatile.Read(ref transient).Values.Sum(s => s.Count);
 
     public void CollectNow() => Interlocked.Exchange(ref dirtyAt, DateTime.UtcNow.Ticks);
+
+    public void CollectAndResend()
+    {
+        Interlocked.Exchange(ref forced, 1);
+        CollectNow();
+    }
+
+    public void Recheck(string path)
+    {
+        hashCache.TryRemove(path, out _);
+        CollectNow();
+    }
 
     public void MarkDirty(string source)
     {
@@ -185,6 +198,9 @@ public sealed class CharacterCollector : IDisposable
         }
 
         Interlocked.Exchange(ref busy, 1);
+        var resend = Interlocked.Exchange(ref forced, 0) != 0;
+        if (resend)
+            hashCache.Clear();
         var token = lifetime.Token;
         _ = Task.Run(async () =>
         {
@@ -192,10 +208,10 @@ public sealed class CharacterCollector : IDisposable
             {
                 var snapshot = await BuildAsync(raw, token);
                 Status = $"Collected at {DateTime.Now:HH:mm:ss}.";
-                if (snapshot.Hash == Latest?.Hash)
+                if (!resend && snapshot.Hash == Latest?.Hash)
                     return;
                 Latest = snapshot;
-                changed(snapshot);
+                changed(snapshot, resend);
             }
             catch (OperationCanceledException)
             {

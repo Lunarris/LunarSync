@@ -166,7 +166,7 @@ public sealed class SettingsWindow : ThemedWindow
         {
             var allowed = (config.BlockedForAll & filter) == 0;
             if (ImGui.Checkbox($"{name}##all-{filter}", ref allowed))
-                plugin.SetBlocked(null, filter, !allowed);
+                plugin.SetBlocked(filter, !allowed);
             ImGui.SameLine();
             ImGui.TextDisabled(types);
         }

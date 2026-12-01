@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 using Sync.Protocol;
@@ -12,6 +13,7 @@ namespace Sync.Plugin.Transfer;
 public sealed class FileCache
 {
     private readonly ConcurrentDictionary<string, (string Path, long Size)> entries = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, byte> damaged = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> usedThisSession = new(StringComparer.Ordinal);
     private static readonly TimeSpan StalePart = TimeSpan.FromHours(1);
     private long totalBytes;
@@ -44,21 +46,48 @@ public sealed class FileCache
 
     public string? PathFor(string hash)
     {
-        if (!entries.TryGetValue(hash, out var entry))
+        if (IsDamaged(hash) || !entries.TryGetValue(hash, out var entry))
             return null;
         usedThisSession[hash] = 0;
         return entry.Path;
     }
 
-    public bool Has(string hash) => entries.ContainsKey(hash);
+    public bool Has(string hash) => !IsDamaged(hash) && entries.ContainsKey(hash);
+
+    public bool IsDamaged(string hash) => damaged.ContainsKey(hash);
 
     public string TargetPath(string hash, string extension) =>
-        Path.Combine(Folder, hash[..2], hash + extension);
+        entries.TryGetValue(hash, out var entry) ? entry.Path : Path.Combine(Folder, hash[..2], hash + extension);
+
+    public async Task CheckAsync(string hash, CancellationToken token)
+    {
+        if (!entries.TryGetValue(hash, out var entry))
+            return;
+        try
+        {
+            await using var stream = new FileStream(entry.Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete,
+                1 << 16, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            if (Convert.ToHexStringLower(await SHA256.HashDataAsync(stream, token)) == hash)
+                damaged.TryRemove(hash, out _);
+            else
+                damaged[hash] = 0;
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            damaged[hash] = 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
 
     public void Added(string hash, string path, long size)
     {
         if (entries.TryAdd(hash, (path, size)))
             Interlocked.Add(ref totalBytes, size);
+        else if (entries.TryGetValue(hash, out var old) && entries.TryUpdate(hash, (path, size), old))
+            Interlocked.Add(ref totalBytes, size - old.Size);
+        damaged.TryRemove(hash, out _);
         usedThisSession[hash] = 0;
     }
 
@@ -93,6 +122,7 @@ public sealed class FileCache
             {
                 Interlocked.Add(ref totalBytes, -gone.Size);
                 usedThisSession.TryRemove(c.Key, out _);
+                damaged.TryRemove(c.Key, out _);
                 removed++;
             }
         }
@@ -114,6 +144,7 @@ public sealed class FileCache
     private void Rescan()
     {
         entries.Clear();
+        damaged.Clear();
         Interlocked.Exchange(ref totalBytes, 0);
         var folder = Folder;
         if (folder.Length == 0)

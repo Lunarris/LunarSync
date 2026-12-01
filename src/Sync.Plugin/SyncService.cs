@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Security.Cryptography;
 using System.Text.Json;
+using Microsoft.AspNetCore.SignalR;
 using Sync.Client.Core;
 using Sync.Plugin.Apply;
 using Sync.Plugin.Collection;
@@ -28,6 +29,10 @@ public sealed class SyncService : IDisposable
     private static readonly TimeSpan[] RetryDelays =
         [TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(60)];
 
+    private static readonly TimeSpan[] PushRetryDelays =
+        [TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(5)];
+    private const string RetryNote = " Retrying automatically.";
+
     private readonly object gate = new();
     private readonly Configuration configuration;
     private readonly string keyPath;
@@ -41,6 +46,12 @@ public sealed class SyncService : IDisposable
     private SyncConnection? listed;
     private CharacterSnapshot? snapshot;
     private string? lastBroadcastHash;
+    private readonly HashSet<string> unsentTo = new(StringComparer.Ordinal);
+    private SyncConnection? retryFor;
+    private bool unsentToAll;
+    private bool uploadsPending;
+    private int pushAttempt;
+    private CancellationTokenSource? pushRetry;
     private CancellationTokenSource? lifetime;
     private volatile bool disposed;
 
@@ -113,6 +124,7 @@ public sealed class SyncService : IDisposable
     public event Action<string, IncomingData>? DataReceived;
     public event Action<string>? PairGone;
     public event Action? AllGone;
+    public event Action<string>? FileChanged;
 
     public SyncConnection? Connection => IsConnected ? Volatile.Read(ref connection) : null;
 
@@ -125,10 +137,10 @@ public sealed class SyncService : IDisposable
         }
     }
 
-    public void OnSnapshot(CharacterSnapshot latest)
+    public void OnSnapshot(CharacterSnapshot latest, bool resend)
     {
         Volatile.Write(ref snapshot, latest);
-        PushTo(null);
+        PushTo(null, resend);
     }
 
     public IReadOnlyList<PairEntry> Pairs
@@ -168,6 +180,7 @@ public sealed class SyncService : IDisposable
     {
         var cts = Interlocked.Exchange(ref lifetime, null);
         cts?.Cancel();
+        CancelPushRetry();
         var current = Interlocked.Exchange(ref connection, null);
         if (current is not null)
             _ = Task.Run(async () =>
@@ -292,6 +305,7 @@ public sealed class SyncService : IDisposable
             return;
         disposed = true;
         Interlocked.Exchange(ref lifetime, null)?.Cancel();
+        CancelPushRetry();
         var current = Interlocked.Exchange(ref connection, null);
         if (current is not null)
         {
@@ -362,7 +376,8 @@ public sealed class SyncService : IDisposable
 
     private async Task Release(SyncConnection conn)
     {
-        Interlocked.CompareExchange(ref connection, null, conn);
+        if (ReferenceEquals(Interlocked.CompareExchange(ref connection, null, conn), conn))
+            CancelPushRetry();
         await DisposeQuietly(conn);
     }
 
@@ -499,7 +514,7 @@ public sealed class SyncService : IDisposable
         }
     }
 
-    private void PushTo(IReadOnlyCollection<string>? only)
+    private void PushTo(IReadOnlyCollection<string>? only, bool force = false)
     {
         var conn = Volatile.Read(ref connection);
         if (conn is null || Volatile.Read(ref snapshot) is null || !IsConnected)
@@ -507,47 +522,150 @@ public sealed class SyncService : IDisposable
         if (Recipients(only).Count == 0)
             return;
 
-        _ = Task.Run(async () =>
+        _ = Task.Run(() => PushAsync(conn, only, force, retry: false));
+    }
+
+    private async Task PushAsync(SyncConnection conn, IReadOnlyCollection<string>? only, bool force, bool retry)
+    {
+        await pushGate.WaitAsync();
+        try
         {
-            await pushGate.WaitAsync();
+            var latest = Volatile.Read(ref snapshot);
+            if (!IsCurrent(conn) || latest is null)
+                return;
+            if (!IsConnected)
+            {
+                if (retry)
+                    SchedulePushRetry(conn);
+                return;
+            }
+            if (!ReferenceEquals(retryFor, conn))
+            {
+                ClearUnsent();
+                retryFor = conn;
+            }
+            if (retry)
+                only = unsentToAll ? null : unsentTo.ToArray();
+            else if (only is null && !force && latest.Hash == lastBroadcastHash)
+                return;
+
+            if (Recipients(only).Count == 0 && !(uploadsPending && Recipients(null).Count > 0))
+            {
+                if (retry)
+                    ClearUnsent();
+                return;
+            }
+            if (!retry)
+                pushAttempt = 0;
+
+            bool again;
             try
             {
-                var latest = Volatile.Read(ref snapshot);
-                var recipients = Recipients(only);
-                if (!IsCurrent(conn) || latest is null || recipients.Count == 0)
-                    return;
-                if (only is null && latest.Hash == lastBroadcastHash)
-                    return;
-
-                var failedUploads = await UploadMissingAsync(conn, latest);
+                var upload = await UploadMissingAsync(conn, latest);
                 if (!IsCurrent(conn))
                     return;
-                var (data, envelopes) = CharacterPush.Build(Identity, latest.Files, latest.State, latest.ContentId, recipients);
-                if (envelopes.Count == 0)
-                    return;
-                var result = await conn.PushCharacterDataAsync(data, envelopes);
-                LastPushIsError = result.Error is not null || failedUploads > 0;
-                if (result.Error is not null)
-                {
-                    LastPush = $"Send failed: {DescribeError(result.Error)}";
-                    return;
-                }
-                if (only is null)
-                    lastBroadcastHash = latest.Hash;
-                LastPush = $"Data sent to {result.Delivered} pair(s) at {DateTime.Now:HH:mm}."
-                    + (UploadTotal > 0 ? $" Uploaded {UploadDone - failedUploads} new file(s)." : string.Empty)
-                    + (failedUploads > 0 ? $" {failedUploads} upload(s) failed." : string.Empty);
+                if (uploadsPending && (upload.Uploaded > 0 || upload.Retryable == 0))
+                    only = null;
+                uploadsPending = upload.Retryable > 0;
+                again = await SendAsync(conn, latest, only, upload);
             }
             catch (Exception ex)
             {
-                Plugin.Log.Error(ex, "Character data push failed");
-                LastPushIsError = true;
-                LastPush = $"Send failed: {ex.GetBaseException().Message}";
+                if (!IsCurrent(conn))
+                    return;
+                if (!retry)
+                    Plugin.Log.Error(ex, "Character data push failed");
+                again = !SyncConnection.IsFileError(ex, FileError.InvalidHash);
+                ReportSendFailure(ex.GetBaseException().Message, again);
             }
-            finally
+
+            if (only is null)
             {
-                Uploading = false;
-                pushGate.Release();
+                unsentToAll = again;
+                if (!again)
+                    unsentTo.Clear();
+            }
+            else if (again)
+            {
+                unsentTo.UnionWith(only);
+            }
+            else
+            {
+                unsentTo.ExceptWith(only);
+            }
+
+            if (unsentToAll || unsentTo.Count > 0 || uploadsPending)
+                SchedulePushRetry(conn);
+            else
+                ClearUnsent();
+        }
+        finally
+        {
+            Uploading = false;
+            pushGate.Release();
+        }
+    }
+
+    private async Task<bool> SendAsync(SyncConnection conn, CharacterSnapshot latest, IReadOnlyCollection<string>? only, UploadReport upload)
+    {
+        var recipients = Recipients(only);
+        if (recipients.Count == 0)
+            return false;
+        var (data, envelopes) = CharacterPush.Build(Identity, latest.Files, latest.State, latest.ContentId, recipients);
+        if (envelopes.Count == 0)
+            return false;
+        var result = await conn.PushCharacterDataAsync(data, envelopes);
+        if (result.Error is not null)
+        {
+            var again = result.Error != PushError.InvalidData;
+            ReportSendFailure(DescribeError(result.Error), again);
+            return again;
+        }
+        if (only is null && upload.Retryable == 0)
+            lastBroadcastHash = latest.Hash;
+        var failed = upload.Retryable + upload.Permanent;
+        LastPushIsError = failed > 0;
+        LastPush = $"Data sent to {result.Delivered} pair(s) at {DateTime.Now:HH:mm}."
+            + (UploadTotal > 0 ? $" Uploaded {upload.Uploaded} new file(s)." : string.Empty)
+            + (failed > 0 ? $" {failed} upload(s) failed." : string.Empty)
+            + (upload.Retryable > 0 ? RetryNote : string.Empty);
+        return false;
+    }
+
+    private void ReportSendFailure(string reason, bool again)
+    {
+        LastPushIsError = true;
+        LastPush = again ? $"Send failed: {reason.TrimEnd().TrimEnd('.')}.{RetryNote}" : $"Send failed: {reason}";
+    }
+
+    private void ClearUnsent()
+    {
+        CancelPushRetry();
+        unsentToAll = false;
+        unsentTo.Clear();
+        uploadsPending = false;
+        pushAttempt = 0;
+    }
+
+    private void CancelPushRetry() => Interlocked.Exchange(ref pushRetry, null)?.Cancel();
+
+    private void SchedulePushRetry(SyncConnection conn)
+    {
+        var delay = PushRetryDelays[Math.Min(pushAttempt++, PushRetryDelays.Length - 1)];
+        var cts = new CancellationTokenSource();
+        Interlocked.Exchange(ref pushRetry, cts)?.Cancel();
+        if (disposed || !IsCurrent(conn))
+            cts.Cancel();
+        var token = cts.Token;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(delay, token);
+                await PushAsync(conn, null, force: false, retry: true);
+            }
+            catch (OperationCanceledException)
+            {
             }
         });
     }
@@ -560,34 +678,55 @@ public sealed class SyncService : IDisposable
                 .ToList();
     }
 
-    private async Task<int> UploadMissingAsync(SyncConnection conn, CharacterSnapshot latest)
+    private readonly record struct UploadReport(int Uploaded, int Retryable, int Permanent);
+
+    private async Task<UploadReport> UploadMissingAsync(SyncConnection conn, CharacterSnapshot latest)
     {
         UploadTotal = UploadDone = 0;
         if (latest.LocalFiles.Count == 0)
-            return 0;
+            return default;
         var missing = await conn.FilesMissingAsync(latest.LocalFiles.Keys);
         if (missing.Count == 0)
-            return 0;
+            return default;
         UploadTotal = missing.Count;
         Uploading = true;
-        var failed = 0;
+        int uploaded = 0, retryable = 0, permanent = 0;
         foreach (var hash in missing)
         {
             if (!IsCurrent(conn))
                 break;
+            string? error;
             try
             {
-                var result = await conn.UploadFileAsync(hash, latest.LocalFiles[hash]);
-                if (result.Error is not null)
-                    failed++;
+                error = (await conn.UploadFileAsync(hash, latest.LocalFiles[hash])).Error;
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            catch (Exception ex) when (IsConnected && ex is IOException or UnauthorizedAccessException or HubException)
             {
-                failed++;
+                retryable++;
+                UploadDone++;
+                continue;
             }
             UploadDone++;
+            switch (error)
+            {
+                case null:
+                    uploaded++;
+                    break;
+                case FileError.NotAllowed or FileError.TooLarge or FileError.InvalidHash:
+                    permanent++;
+                    break;
+                case FileError.HashMismatch:
+                    retryable++;
+                    FileChanged?.Invoke(latest.LocalFiles[hash]);
+                    break;
+                case RateLimitError.RateLimited:
+                    return new UploadReport(uploaded, missing.Count - uploaded - permanent, permanent);
+                default:
+                    retryable++;
+                    break;
+            }
         }
-        return failed;
+        return new UploadReport(uploaded, retryable, permanent);
     }
 
     private void Upsert(PairEntry entry)

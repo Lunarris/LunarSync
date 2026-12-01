@@ -13,6 +13,7 @@ public sealed class PermissionWindow : ThemedWindow
     private string uid = string.Empty;
     private string name = string.Empty;
     private bool placeAtMouse;
+    private bool bringToFront;
 
     public PermissionWindow(Plugin plugin) : base("Change Permission###LunarSyncPermission")
     {
@@ -30,6 +31,7 @@ public sealed class PermissionWindow : ThemedWindow
         foreach (var (filter, _, _) in SyncFilters.All)
             allowed[filter] = (blocked & filter) == 0;
         placeAtMouse = true;
+        bringToFront = true;
         IsOpen = true;
     }
 
@@ -44,6 +46,12 @@ public sealed class PermissionWindow : ThemedWindow
 
     protected override void DrawContents()
     {
+        if (bringToFront)
+        {
+            ImGuiP.BringWindowToDisplayFront(ImGuiP.GetCurrentWindow());
+            bringToFront = false;
+        }
+
         var config = plugin.Configuration;
         foreach (var (filter, label, _) in SyncFilters.All)
         {

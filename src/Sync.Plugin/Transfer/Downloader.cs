@@ -13,16 +13,20 @@ namespace Sync.Plugin.Transfer;
 public sealed class Downloader
 {
     private const int Parallel = 3;
+    private const int MaxCorrupted = 4;
+    private static readonly TimeSpan LogInterval = TimeSpan.FromMinutes(10);
 
     private readonly FileCache cache;
     private readonly Func<SyncConnection?> connection;
     private readonly ConcurrentDictionary<string, Task<bool>> inflight = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, int> corrupted = new(StringComparer.Ordinal);
     private readonly object queueGate = new();
     private readonly PriorityQueue<TaskCompletionSource, (int Priority, long Order)> waiting = new();
     private int free = Parallel;
     private long order;
     private long bytesReceived;
     private int active;
+    private long nextLog;
 
     private readonly CancellationToken lifetime;
 
@@ -44,6 +48,8 @@ public sealed class Downloader
             return Task.FromResult(true);
         return inflight.GetOrAdd(hash, h => RunAsync(h, extension, (int)tier, lifetime));
     }
+
+    public bool ShouldRetry(string hash) => corrupted.GetValueOrDefault(hash) < MaxCorrupted;
 
     private async Task AcquireAsync(int priority, CancellationToken token)
     {
@@ -87,7 +93,7 @@ public sealed class Downloader
                 if (cache.Has(hash))
                     return true;
                 var target = cache.TargetPath(hash, extension);
-                if (File.Exists(target))
+                if (!cache.IsDamaged(hash) && File.Exists(target))
                 {
                     cache.Added(hash, target, new FileInfo(target).Length);
                     return true;
@@ -101,6 +107,7 @@ public sealed class Downloader
                 var (size, received) = await conn.DownloadFileAsync(hash, target, token);
                 Interlocked.Add(ref bytesReceived, received);
                 cache.Added(hash, target, size);
+                corrupted.TryRemove(hash, out _);
                 return true;
             }
             finally
@@ -122,13 +129,17 @@ public sealed class Downloader
         }
         catch (InvalidDataException)
         {
-            LastError = "A file arrived corrupted. It was removed and will be downloaded again.";
+            corrupted.AddOrUpdate(hash, 1, (_, n) => n + 1);
+            LastError = "A file arrived corrupted. Try re-applying their mods.";
             return false;
         }
         catch (Exception ex)
         {
             LastError = ex.GetBaseException().Message;
-            Plugin.Log.Error(ex, "File download failed");
+            var now = DateTime.UtcNow.Ticks;
+            var due = Interlocked.Read(ref nextLog);
+            if (now >= due && Interlocked.CompareExchange(ref nextLog, now + LogInterval.Ticks, due) == due)
+                Plugin.Log.Error(ex, "File download failed");
             return false;
         }
         finally

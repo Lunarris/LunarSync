@@ -419,7 +419,7 @@ public sealed class MainWindow : ThemedWindow
         ImGui.TextUnformatted(config.NameOf(pair));
         var rightClicked = pair.State == PairState.Paired && ImGui.IsItemClicked(ImGuiMouseButton.Right);
         Ui.Tooltip(Details(pair, status, view, plugin.PairSync.BlockedFor(pair.Uid), config.NicknameOf(pair.Uid)));
-        if (view is { Phase: PairSyncPhase.Downloading } && !paused && config.ApplyPairs)
+        if (view is { Phase: PairSyncPhase.Downloading } or { Phase: PairSyncPhase.Applied, Updating: true } && !paused && config.ApplyPairs)
         {
             ImGui.SameLine();
             ImGui.TextDisabled($"{view.FilesReady}/{view.FilesTotal}");
@@ -497,21 +497,13 @@ public sealed class MainWindow : ThemedWindow
         if (pair.Alias is not null && ImGui.MenuItem("Copy alias"))
             ImGui.SetClipboardText(pair.Alias);
         ImGui.Separator();
-
-        ImGui.TextDisabled("Load from this pair");
-        var pairBlocked = config.BlockedByPair.GetValueOrDefault(pair.Uid);
-        foreach (var (filter, name, types) in SyncFilters.All)
-        {
-            var offForAll = (config.BlockedForAll & filter) != 0;
-            var allowed = !offForAll && (pairBlocked & filter) == 0;
-            using (ImRaii.Disabled(offForAll))
-            {
-                if (ImGui.Checkbox($"{name}##load-{filter}", ref allowed))
-                    plugin.SetBlocked(pair.Uid, filter, !allowed);
-            }
-            Ui.Tooltip(offForAll ? $"{name} are off for everyone in Settings > Syncing." : $"{types} files.");
-        }
-        ImGui.Separator();
+        var paused = config.PausedPairs.Contains(pair.Uid);
+        if (ImGui.MenuItem(paused ? "Resume" : "Pause"))
+            plugin.SetPaused(pair.Uid, !paused);
+        if (ImGui.MenuItem("Re-apply mods", string.Empty, false, !paused && config.ApplyPairs))
+            plugin.PairSync.Reapply(pair.Uid);
+        if (ImGui.MenuItem("Change permissions"))
+            plugin.OpenPermissions(pair.Uid, config.NameOf(pair));
         var ctrl = ImGui.GetIO().KeyCtrl;
         using (ImRaii.PushColor(ImGuiCol.Text, Ui.Red, ctrl))
         {
@@ -537,9 +529,10 @@ public sealed class MainWindow : ThemedWindow
             return (FontAwesomeIcon.PauseCircle, Ui.Yellow, paused ? "Paused by you" : "Everyone is paused");
         return view?.Phase switch
         {
+            PairSyncPhase.Applied when view.Updating => (FontAwesomeIcon.Download, Ui.Accent, "Downloading"),
             PairSyncPhase.Applied when view.FilesFailed > 0 => (FontAwesomeIcon.Eye, Ui.Yellow, $"Visible, {view.FilesFailed} file(s) missing"),
-            PairSyncPhase.Applied => (FontAwesomeIcon.Eye, Ui.Green, "Visible, mods applied"),
-            PairSyncPhase.Downloading => (FontAwesomeIcon.Download, Ui.Accent, "Nearby, downloading their files"),
+            PairSyncPhase.Applied => (FontAwesomeIcon.Eye, Ui.Green, "Visible"),
+            PairSyncPhase.Downloading => (FontAwesomeIcon.Download, Ui.Accent, "Downloading"),
             PairSyncPhase.NotNearby => (FontAwesomeIcon.User, Ui.Green, "Online, not nearby"),
             _ => (FontAwesomeIcon.User, Ui.Green, "Online, waiting for their data"),
         };
