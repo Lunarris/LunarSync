@@ -18,14 +18,28 @@ using LociUnregister = LociApi.Ipc.UnregisterByPtr;
 
 namespace Sync.Plugin.Interop;
 
+/// <summary>What happened when LunarSync tried to give a game object its temporary collection.</summary>
+public enum AssignResult
+{
+    Assigned,
+
+    Occupied,
+
+    Failed,
+}
+
 public sealed class ApplyIpc
 {
     public const uint GlamourerLock = 0x4C53594E;
     public const string Tag = "LunarSync";
 
+    public const string CollectionPrefix = "LunarSync_";
+
     private readonly CreateTemporaryCollection createCollection;
     private readonly DeleteTemporaryCollection deleteCollection;
     private readonly AssignTemporaryCollection assignCollection;
+    private readonly GetCollectionForObject objectCollection;
+    private readonly GetCollections permanentCollections;
     private readonly AddTemporaryMod addMod;
     private readonly RemoveTemporaryMod removeMod;
     private readonly RedrawObject redraw;
@@ -54,6 +68,8 @@ public sealed class ApplyIpc
         createCollection = new CreateTemporaryCollection(pi);
         deleteCollection = new DeleteTemporaryCollection(pi);
         assignCollection = new AssignTemporaryCollection(pi);
+        objectCollection = new GetCollectionForObject(pi);
+        permanentCollections = new GetCollections(pi);
         addMod = new AddTemporaryMod(pi);
         removeMod = new RemoveTemporaryMod(pi);
         redraw = new RedrawObject(pi);
@@ -98,8 +114,27 @@ public sealed class ApplyIpc
             Run("Penumbra", () => deleteCollection.Invoke(id));
     }
 
-    public bool AssignCollection(Guid id, int objectIndex) =>
-        id != Guid.Empty && Run("Penumbra", () => assignCollection.Invoke(id, objectIndex, true) == PenumbraApiEc.Success);
+    public AssignResult AssignCollection(Guid id, int objectIndex, bool force)
+    {
+        if (id == Guid.Empty)
+            return AssignResult.Failed;
+        var result = Run("Penumbra", () => (PenumbraApiEc?)assignCollection.Invoke(id, objectIndex, force));
+        return result switch
+        {
+            PenumbraApiEc.Success => AssignResult.Assigned,
+            PenumbraApiEc.CharacterCollectionExists => AssignResult.Occupied,
+            _ => AssignResult.Failed,
+        };
+    }
+
+    public (Guid Id, string Name)? EffectiveCollection(int objectIndex) => Run("Penumbra", () =>
+    {
+        var (valid, _, effective) = objectCollection.Invoke(objectIndex);
+        return valid ? effective : ((Guid Id, string Name)?)null;
+    });
+
+    public bool? IsPermanentCollection(Guid id) =>
+        Run("Penumbra", () => (bool?)permanentCollections.Invoke().ContainsKey(id));
 
     public bool SetMod(Guid id, Dictionary<string, string> paths, string manipulations) => Run("Penumbra", () =>
     {
@@ -117,6 +152,9 @@ public sealed class ApplyIpc
         glamourerUnlock.Invoke(objectIndex, GlamourerLock);
         glamourerRevert.Invoke(objectIndex, GlamourerLock);
     });
+
+    public void GlamourerRelease(int objectIndex) =>
+        Run("Glamourer", () => glamourerUnlock.Invoke(objectIndex, GlamourerLock));
 
     public void GlamourerRevertByName(string name) => Run("Glamourer", () =>
     {

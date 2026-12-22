@@ -61,6 +61,10 @@ public class Configuration : IPluginConfiguration
 
     public Windows.ThemeScheme ThemeScheme { get; set; } = Windows.ThemeScheme.Midnight;
 
+    public bool ShowPairGrid { get; set; }
+
+    public bool ShowPairLines { get; set; }
+
     public HashSet<string> AutoNicknamed { get; set; } = new(StringComparer.Ordinal);
 
     public string? NicknameOf(string uid) => PairNicknames.TryGetValue(uid, out var nickname) ? nickname : null;

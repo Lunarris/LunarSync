@@ -40,6 +40,7 @@ public sealed class MainWindow : ThemedWindow
     private string? highlight;
     private DateTime highlightUntil;
     private bool scrollToHighlight;
+    private string? hoveredName;
     private string nicknameInput = string.Empty;
     private const int NicknameMaxLength = 32;
 
@@ -351,23 +352,42 @@ public sealed class MainWindow : ThemedWindow
 
         var requests = shown.Where(p => p.State != PairState.Paired)
             .OrderBy(p => plugin.Configuration.NameOf(p), StringComparer.OrdinalIgnoreCase).ToList();
+        var folders = new List<(string Label, List<PairEntry> Members)>();
         if (requests.Count > 0)
-            DrawFolder(sync, $"Requests ({requests.Count})###folder-requests", requests);
+            folders.Add(($"Requests ({requests.Count})###folder-requests", requests));
 
         var groups = shown.Where(p => p.State == PairState.Paired).GroupBy(TabOf)
             .ToDictionary(g => g.Key, g => g.OrderBy(p => plugin.Configuration.NameOf(p), StringComparer.OrdinalIgnoreCase).ToList());
         foreach (var tab in Enum.GetValues<PairTab>())
         {
             var members = groups.GetValueOrDefault(tab) ?? [];
-            DrawFolder(sync, $"{TabName(tab)} ({members.Count})###folder-{tab}", members);
+            folders.Add(($"{TabName(tab)} ({members.Count})###folder-{tab}", members));
+        }
+
+        var showGrid = plugin.ShowPairGrid;
+        var showLines = plugin.ShowPairLines;
+        var lineColor = ImGui.GetColorU32(ImGuiCol.TextDisabled, 0.5f);
+        for (var i = 0; i < folders.Count; i++)
+        {
+            if (showLines && i > 0)
+            {
+                using (ImRaii.PushColor(ImGuiCol.Separator, lineColor))
+                    ImGui.Separator();
+            }
+            DrawFolder(sync, folders[i].Label, folders[i].Members, showGrid, lineColor);
         }
     }
 
-    private void DrawFolder(SyncService sync, string label, List<PairEntry> members)
+    private void DrawFolder(SyncService sync, string label, List<PairEntry> members, bool showGrid, uint lineColor)
     {
         if (scrollToHighlight && members.Any(p => p.Uid == highlight))
             ImGui.SetNextItemOpen(true);
-        using var node = ImRaii.TreeNode(label, ImGuiTreeNodeFlags.DefaultOpen | ImGuiTreeNodeFlags.SpanAvailWidth);
+        var flags = ImGuiTreeNodeFlags.DefaultOpen | ImGuiTreeNodeFlags.SpanAvailWidth;
+        if (showGrid)
+            flags |= ImGuiTreeNodeFlags.FramePadding;
+        using var node = ImRaii.TreeNode(label, flags);
+        if (showGrid)
+            ImGui.GetWindowDrawList().AddRect(ImGui.GetItemRectMin(), ImGui.GetItemRectMax(), lineColor);
         if (!node.Success)
             return;
         foreach (var pair in members)
@@ -416,7 +436,13 @@ public sealed class MainWindow : ThemedWindow
         Ui.Icon(icon, color);
         Ui.Tooltip(status);
         ImGui.SameLine();
-        ImGui.TextUnformatted(config.NameOf(pair));
+        var nameHovered = hoveredName == pair.Uid;
+        using (ImRaii.PushColor(ImGuiCol.Text, Ui.Accent, nameHovered))
+            ImGui.TextUnformatted(config.NameOf(pair));
+        if (ImGui.IsItemHovered())
+            hoveredName = pair.Uid;
+        else if (nameHovered)
+            hoveredName = null;
         var rightClicked = pair.State == PairState.Paired && ImGui.IsItemClicked(ImGuiMouseButton.Right);
         Ui.Tooltip(Details(pair, status, view, plugin.PairSync.BlockedFor(pair.Uid), config.NicknameOf(pair.Uid)));
         if (view is { Phase: PairSyncPhase.Downloading } or { Phase: PairSyncPhase.Applied, Updating: true } && !paused && config.ApplyPairs)
@@ -534,6 +560,7 @@ public sealed class MainWindow : ThemedWindow
             PairSyncPhase.Applied => (FontAwesomeIcon.Eye, Ui.Green, "Visible"),
             PairSyncPhase.Downloading => (FontAwesomeIcon.Download, Ui.Accent, "Downloading"),
             PairSyncPhase.NotNearby => (FontAwesomeIcon.User, Ui.Green, "Online, not nearby"),
+            PairSyncPhase.OtherSync => (FontAwesomeIcon.ExchangeAlt, Ui.Yellow, $"Synced by {view.OtherSync} instead"),
             _ => (FontAwesomeIcon.User, Ui.Green, "Online, waiting for their data"),
         };
     }
@@ -555,6 +582,12 @@ public sealed class MainWindow : ThemedWindow
                 lines.Add($"{view.FilesReady} of {view.FilesTotal} files downloaded.");
             if (view.Phase == PairSyncPhase.NotNearby && view.FilesReady < view.FilesTotal)
                 lines.Add("The rest download when their character is near you.");
+            if (view.Phase == PairSyncPhase.OtherSync)
+            {
+                lines.Add($"{view.OtherSync} already applies this player's mods (Penumbra collection \"{view.OtherCollection}\"),");
+                lines.Add("so Lunar Sync stays out of the way to avoid mixing the two.");
+                lines.Add($"To use Lunar Sync for them, pause or unpair them in {view.OtherSync}. Lunar Sync takes over within a few seconds.");
+            }
             if (view.Error is not null)
                 lines.Add(view.Error);
         }

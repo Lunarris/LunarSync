@@ -26,13 +26,18 @@ public enum PairSyncPhase
     NotNearby,
     Applied,
     Paused,
+    OtherSync,
 }
 
-public sealed record PairSyncView(PairSyncPhase Phase, int FilesTotal, int FilesReady, int FilesFailed, DateTime? AppliedAt, string? Error, string Build, bool Updating);
+/// <param name="OtherSync">When <see cref="PairSyncPhase.OtherSync"/>: the other plugin's name, as far as it can be told.</param>
+/// <param name="OtherCollection">When <see cref="PairSyncPhase.OtherSync"/>: the name of the other plugin's collection.</param>
+public sealed record PairSyncView(PairSyncPhase Phase, int FilesTotal, int FilesReady, int FilesFailed, DateTime? AppliedAt, string? Error, string Build, bool Updating,
+    string? OtherSync = null, string? OtherCollection = null);
 
 public sealed class PairSyncManager : IDisposable
 {
     private const int DownloadAttempts = 4;
+    private static readonly TimeSpan OwnerCheckInterval = TimeSpan.FromSeconds(2);
     private const string ModError = "Couldn't load their mods. Try re-applying them.";
     private static readonly TimeSpan ScanInterval = TimeSpan.FromMilliseconds(250);
     private static readonly TimeSpan DataRequestInterval = TimeSpan.FromSeconds(10);
@@ -90,7 +95,15 @@ public sealed class PairSyncManager : IDisposable
         public int ModVersion = -1;
         public DateTime ModRetryAt = DateTime.MaxValue;
         public readonly Dictionary<SyncObjectKind, Guid> Customize = [];
+
+        public string? OtherSync;
+
+        public string? OtherCollection;
+
+        public DateTime OwnerCheckAt = DateTime.MinValue;
     }
+
+    public event Action<string, string, string>? YieldedToOtherSync;
 
     public PairSyncManager(IFramework framework, IObjectTable objectTable, ApplyIpc ipc, FileCache cache,
         Configuration configuration, CrashGuard crashGuard, Func<SyncConnection?> connection)
@@ -127,7 +140,7 @@ public sealed class PairSyncManager : IDisposable
             var error = !r.ModFailed ? r.Error : r.Error is null ? ModError : r.Error + "\n" + ModError;
             var updating = r.Data is not null && (r.ReadyVersion < r.Version || r.Repairing);
             return new PairSyncView(r.Phase, r.FilesTotal, r.FilesReady, r.FilesFailed, r.AppliedAt, error,
-                r.Data?.State.ClientBuild ?? string.Empty, updating);
+                r.Data?.State.ClientBuild ?? string.Empty, updating, r.OtherSync, r.OtherCollection);
         }
     }
 
@@ -591,11 +604,17 @@ public sealed class PairSyncManager : IDisposable
         {
             Revert(r);
             r.Phase = PairSyncPhase.NotNearby;
+            r.OwnerCheckAt = DateTime.MinValue;
             return;
         }
         AutoNickname(r.Uid, player.Value.Index);
         if (r.Objects.Length > 0 && r.Objects[0].Address != player.Value.Address)
+        {
             Revert(r);
+            r.OwnerCheckAt = DateTime.MinValue;
+        }
+        if (YieldsToOtherSync(r, player.Value.Index))
+            return;
         if (ready < version)
         {
             StartDownload(r, data, version);
@@ -660,14 +679,21 @@ public sealed class PairSyncManager : IDisposable
         {
             var created = r.Collection == Guid.Empty;
             if (created)
-                r.Collection = ipc.CreateCollection("LunarSync_" + r.Uid[..8]);
+                r.Collection = ipc.CreateCollection(ApplyIpc.CollectionPrefix + r.Uid[..8]);
             modFailed = r.Collection == Guid.Empty;
             if (!modFailed)
             {
                 foreach (var o in owned.Where(o => created || fresh.Contains(o)))
                 {
-                    if (ipc.AssignCollection(r.Collection, o.Index))
+                    if (AssignOwnCollection(r.Collection, o.Index, out var other))
                         redraw.Add(o.Index);
+                    else if (other is not null)
+                    {
+                        // Another sync plugin got there first. Nothing but the collection has been
+                        // touched in this pass yet, so yielding here leaves no half-applied state.
+                        StartYield(r, other, player: owned[0].Index);
+                        return;
+                    }
                 }
                 if (modKey != r.ModKey)
                     crashGuard.Arm(risky, configuration.NicknameOf(r.Uid) ?? "pair " + r.Uid[..8]);
@@ -804,6 +830,111 @@ public sealed class PairSyncManager : IDisposable
         r.AppliedAt = null;
         if (r.Phase == PairSyncPhase.Applied)
             r.Phase = PairSyncPhase.NotNearby;
+    }
+
+    private bool YieldsToOtherSync(PairRecord r, ushort player)
+    {
+        var now = DateTime.UtcNow;
+        if (now < r.OwnerCheckAt)
+            return r.OtherSync is not null;
+        r.OwnerCheckAt = now + OwnerCheckInterval;
+
+        var other = ForeignCollection(player);
+        if (other is not null)
+        {
+            if (r.OtherCollection != other)
+                StartYield(r, other, player);
+            r.Phase = PairSyncPhase.OtherSync;
+            return true;
+        }
+
+        if (r.OtherSync is not null)
+        {
+            Plugin.Log.Information("{Plugin} no longer syncs pair {Uid}, applying with Lunar Sync again", r.OtherSync, r.Uid[..8]);
+            lock (r)
+                r.OtherSync = r.OtherCollection = null;
+        }
+        return false;
+    }
+
+    private void StartYield(PairRecord r, string collection, ushort player)
+    {
+        var first = r.OtherSync is null;
+        lock (r)
+        {
+            r.OtherCollection = collection;
+            r.OtherSync = PluginNameOf(collection);
+        }
+        Yield(r);
+        r.Phase = PairSyncPhase.OtherSync;
+        r.OwnerCheckAt = DateTime.UtcNow + OwnerCheckInterval;
+        Plugin.Log.Information("Pair {Uid} is synced by {Plugin} (collection {Collection}), Lunar Sync is yielding",
+            r.Uid[..8], r.OtherSync, collection);
+        if (first)
+        {
+            var name = objectTable[player]?.Name.TextValue ?? string.Empty;
+            YieldedToOtherSync?.Invoke(r.Uid, name, r.OtherSync);
+        }
+    }
+
+    private void Yield(PairRecord r)
+    {
+        if (r.Collection != Guid.Empty)
+        {
+            ipc.DeleteCollection(r.Collection);
+            r.Collection = Guid.Empty;
+            r.ModKey = null;
+        }
+        foreach (var o in r.Objects)
+        {
+            if (OwnedObjects.StillAt(objectTable, o.Index, o.Address))
+                ipc.GlamourerRelease(o.Index);
+        }
+        foreach (var id in r.Customize.Values)
+            ipc.CustomizeDelete(id);
+        r.Customize.Clear();
+
+        // Forget what was applied, so everything is applied fresh once the other plugin lets go.
+        SetModResult(r, -1, false);
+        r.Objects = [];
+        r.AppliedState = null;
+        r.AppliedVersion = -1;
+        r.AppliedName = null;
+        r.AppliedAt = null;
+    }
+
+    private bool AssignOwnCollection(Guid collection, int index, out string? other)
+    {
+        other = null;
+        switch (ipc.AssignCollection(collection, index, force: false))
+        {
+            case AssignResult.Assigned:
+                return true;
+            case AssignResult.Failed:
+                return false;
+        }
+
+        // Penumbra refused because something is already assigned. Only another plugin's temporary
+        // collection is a reason to back off; anything else (the user's own assignment, or one of
+        // LunarSync's left over from an earlier session) is replaced as before.
+        other = ForeignCollection(index);
+        return other is null && ipc.AssignCollection(collection, index, force: true) == AssignResult.Assigned;
+    }
+
+    private string? ForeignCollection(int index)
+    {
+        if (ipc.EffectiveCollection(index) is not { } effective || effective.Id == Guid.Empty)
+            return null;
+        if (IsPairCollection(effective.Id) || effective.Name.StartsWith(ApplyIpc.CollectionPrefix, StringComparison.Ordinal))
+            return null;
+        return ipc.IsPermanentCollection(effective.Id) == false ? effective.Name : null;
+    }
+
+    private static string PluginNameOf(string collection)
+    {
+        var cut = collection.IndexOf('_');
+        var name = (cut > 0 ? collection[..cut] : collection).Trim();
+        return name.Length > 0 ? name : "another plugin";
     }
 
     private Dictionary<string, string> BuildPaths(PairRecord r, IncomingData data, List<(string Hash, string GamePath)> risky)

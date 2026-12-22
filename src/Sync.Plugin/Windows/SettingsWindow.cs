@@ -24,6 +24,8 @@ public sealed class SettingsWindow : ThemedWindow
     private bool autoNickname;
     private bool useTheme;
     private ThemeScheme themeScheme;
+    private bool showPairGrid;
+    private bool showPairLines;
     private string cacheFolder = string.Empty;
     private float cacheGigabytes;
 
@@ -58,6 +60,8 @@ public sealed class SettingsWindow : ThemedWindow
         autoNickname = config.AutoNicknameFromCharacter;
         useTheme = config.UseTheme;
         themeScheme = config.ThemeScheme;
+        showPairGrid = config.ShowPairGrid;
+        showPairLines = config.ShowPairLines;
         cacheFolder = plugin.CacheFolder;
         cacheGigabytes = (float)config.MaxCacheGigabytes;
     }
@@ -71,6 +75,8 @@ public sealed class SettingsWindow : ThemedWindow
             || autoNickname != config.AutoNicknameFromCharacter
             || useTheme != config.UseTheme
             || themeScheme != config.ThemeScheme
+            || showPairGrid != config.ShowPairGrid
+            || showPairLines != config.ShowPairLines
             || !string.Equals(Path.TrimEndingDirectorySeparator(cacheFolder.Trim()), Path.TrimEndingDirectorySeparator(plugin.CacheFolder), StringComparison.OrdinalIgnoreCase)
             || Math.Abs(cacheGigabytes - config.MaxCacheGigabytes) > 0.01;
     }
@@ -323,11 +329,27 @@ public sealed class SettingsWindow : ThemedWindow
 
     public (bool UseTheme, ThemeScheme Scheme)? ThemePreview => IsOpen ? (useTheme, themeScheme) : null;
 
+    public bool? PairGridPreview => IsOpen ? showPairGrid : null;
+
+    public bool? PairLinesPreview => IsOpen ? showPairLines : null;
+
     private void DrawTheme()
     {
         Ui.OptionCheckbox("Use dark theme", ref useTheme, "Off uses the standard Dalamud style. Changes preview right away; Save keeps them.");
 
-        using var disabled = ImRaii.Disabled(!useTheme);
+        using (ImRaii.Disabled(!useTheme))
+            DrawSchemeCombo();
+
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.Spacing();
+
+        Ui.OptionCheckbox("Show grid around category names", ref showPairGrid, "Makes it easier to see who is in each group.");
+        Ui.OptionCheckbox("Show line between groups", ref showPairLines, "Separates each category with a line.");
+    }
+
+    private void DrawSchemeCombo()
+    {
         ImGui.SetNextItemWidth(150 * ImGuiHelpers.GlobalScale);
         using var combo = ImRaii.Combo("Color scheme", Theme.SchemeName(themeScheme));
         if (!combo.Success)
@@ -398,6 +420,8 @@ public sealed class SettingsWindow : ThemedWindow
         config.AutoNicknameFromCharacter = autoNickname;
         config.UseTheme = useTheme;
         config.ThemeScheme = themeScheme;
+        config.ShowPairGrid = showPairGrid;
+        config.ShowPairLines = showPairLines;
         config.CacheFolder = folder;
         config.MaxCacheGigabytes = Math.Round(cacheGigabytes);
         config.Save();

@@ -43,6 +43,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly PairContextMenu pairMenu;
     private bool wantConnected;
     private readonly HashSet<string> notifiedDropped = new(StringComparer.Ordinal);
+    private readonly HashSet<string> notifiedYielded = new(StringComparer.Ordinal);
 
     private readonly MainWindow mainWindow;
     private readonly SettingsWindow settingsWindow;
@@ -84,6 +85,7 @@ public sealed class Plugin : IDalamudPlugin
         Sync.DataReceived += PairSync.OnData;
         Sync.PairGone += PairSync.OnGone;
         Sync.AllGone += PairSync.OnAllGone;
+        PairSync.YieldedToOtherSync += OnYieldedToOtherSync;
 
         Collector = new CharacterCollector(Framework, ObjectTable, ClientState, new PluginIpc(PluginInterface),
             () => previewWindow.IsOpen || (Sync.IsConnected && Sync.HasOnlinePairs), OnSnapshot,
@@ -127,6 +129,7 @@ public sealed class Plugin : IDalamudPlugin
         Sync.DataReceived -= PairSync.OnData;
         Sync.PairGone -= PairSync.OnGone;
         Sync.AllGone -= PairSync.OnAllGone;
+        PairSync.YieldedToOtherSync -= OnYieldedToOtherSync;
         Sync.Dispose();
         PairSync.Dispose();
         CrashGuard.Dispose();
@@ -148,6 +151,21 @@ public sealed class Plugin : IDalamudPlugin
             }));
         }
         Sync.OnSnapshot(snapshot, resend);
+    }
+
+    private void OnYieldedToOtherSync(string uid, string characterName, string otherPlugin)
+    {
+        if (!notifiedYielded.Add(uid))
+            return;
+        var who = Configuration.NicknameOf(uid) ?? (characterName.Length > 0 ? characterName : "a pair");
+        Notifications.AddNotification(new Notification
+        {
+            Title = $"Lunar Sync: {who} is synced by {otherPlugin}",
+            Content = $"{otherPlugin} is already applying {who}'s mods, so Lunar Sync won't, to avoid mixing the two. "
+                + $"To use Lunar Sync for them, pause or unpair them in {otherPlugin}.",
+            Type = NotificationType.Info,
+            Minimized = false,
+        });
     }
 
     private static string ReadBuild()
@@ -208,6 +226,10 @@ public sealed class Plugin : IDalamudPlugin
             setupWindow.Toggle();
     }
     public void ToggleSettingsUi() => settingsWindow.Toggle();
+
+    public bool ShowPairGrid => settingsWindow.PairGridPreview ?? Configuration.ShowPairGrid;
+
+    public bool ShowPairLines => settingsWindow.PairLinesPreview ?? Configuration.ShowPairLines;
 
     private void DrawUi()
     {
