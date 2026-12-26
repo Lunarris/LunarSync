@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Project Sdk="Dalamud.NET.Sdk/15.0.0">
   <PropertyGroup>
-    <Version>0.1.0.2</Version>
+    <Version>0.1.0.3</Version>
     <AssemblyName>LunarSync</AssemblyName>
     <RootNamespace>Sync.Plugin</RootNamespace>
     <Author>Lunarris</Author>
@@ -29,4 +29,7 @@
     <PackageReference Include="Glamourer.Api" Version="2.8.0" />
     <PackageReference Include="Loci.Api" Version="0.1.0" />
   </ItemGroup>
+
+  <Import Project="..\..\..\LunarTheme\LunarTheme.props" />
+
 </Project>

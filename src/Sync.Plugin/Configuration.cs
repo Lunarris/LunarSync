@@ -59,7 +59,7 @@ public class Configuration : IPluginConfiguration
 
     public bool UseTheme { get; set; }
 
-    public Windows.ThemeScheme ThemeScheme { get; set; } = Windows.ThemeScheme.Midnight;
+    public ThemeScheme ThemeScheme { get; set; } = ThemeScheme.Midnight;
 
     public bool ShowPairGrid { get; set; }
 
